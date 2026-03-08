@@ -34,7 +34,14 @@ import {
   isSupportStreamOptionsProvider,
   isVertexProvider
 } from '@renderer/utils/provider'
-import { defaultAppHeaders } from '@shared/utils'
+import {
+  defaultAppHeaders,
+  injectMoonshotBuiltinWebSearchTool,
+  isMoonshotProviderLike,
+  MOONSHOT_WEB_SEARCH_TOOL_DEFINITION,
+  MOONSHOT_WEB_SEARCH_TOOL_NAME,
+  normalizeMoonshotBuiltinToolMessages
+} from '@shared/utils'
 import { cloneDeep, isEmpty } from 'lodash'
 
 import type { AiSdkConfig } from '../types'
@@ -277,6 +284,12 @@ export function providerToAiSdkConfig(actualProvider: Provider, model: Model): A
     _fetch = createDeveloperToSystemFetch(fetch)
   }
 
+  // Moonshot requires builtin_function.$web_search in tools for built-in web search.
+  // Add a final outbound safeguard so the request body sent to Moonshot is never tools: [] when tool_choice is not none.
+  if (isMoonshotProviderLike(actualProvider, SystemProviderIds.moonshot)) {
+    _fetch = createMoonshotBuiltinSearchFetch(_fetch ?? fetch)
+  }
+
   const baseExtraOptions = {
     fetch: _fetch,
     endpoint,
@@ -449,8 +462,54 @@ function createDeveloperToSystemFetch(originalFetch?: typeof fetch): typeof fetc
   }
 }
 
+function createMoonshotBuiltinSearchFetch(originalFetch?: typeof fetch): typeof fetch {
+  const baseFetch = originalFetch ?? fetch
+  return async (input: RequestInfo | URL, init?: RequestInit) => {
+    let options = init
+    if (options?.body && typeof options.body === 'string') {
+      try {
+        const body = JSON.parse(options.body)
+        let hasChanges = false
+
+        // Layer 2/3 (renderer outbound safety net):
+        // keep request normalization and tool injection here because not all calls go through main API server.
+        // This must stay behaviorally aligned with main and legacy client layers.
+        // Only apply to chat-completions style payloads.
+        if (Array.isArray(body.messages) && body.tool_choice !== 'none') {
+          const normalizedMessages = normalizeMoonshotBuiltinToolMessages(body.messages, MOONSHOT_WEB_SEARCH_TOOL_NAME)
+          if (normalizedMessages.hasChanges) {
+            body.messages = normalizedMessages.messages
+            hasChanges = true
+          }
+
+          const result = injectMoonshotBuiltinWebSearchTool(
+            body.tools,
+            body.tool_choice,
+            () => MOONSHOT_WEB_SEARCH_TOOL_DEFINITION as (typeof body.tools)[number]
+          )
+
+          if (result.injected) {
+            body.tools = result.tools
+            hasChanges = true
+          }
+
+          if (hasChanges) {
+            options = {
+              ...options,
+              body: JSON.stringify(body)
+            }
+          }
+        }
+      } catch {
+        // If parsing fails, just use original body
+      }
+    }
+    return baseFetch(input, options)
+  }
+}
+
 /**
- * 准备特殊provider的配置,主要用于异步处理的配置
+ * Prepare special provider configuration, mainly for async setup paths.
  */
 export async function prepareSpecialProviderConfig(
   provider: Provider,
@@ -473,7 +532,7 @@ export async function prepareSpecialProviderConfig(
     }
     case 'cherryai': {
       config.options.fetch = async (url, options) => {
-        // 在这里对最终参数进行签名
+        // Sign the final request payload here.
         const signature = await window.api.cherryai.generateSignature({
           method: 'POST',
           path: '/chat/completions',
